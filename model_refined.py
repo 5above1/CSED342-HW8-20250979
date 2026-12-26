@@ -3,7 +3,19 @@
 # Reuse your completed Problem 2 implementations or implement alternatives.
 # You may modify the architecture and training methods in this file.
 # Optional hooks: configure_optimizer(model, settings), learning_rate(step, settings).
-"""Independent model implementation for Problem 3."""
+"""Independent model implementation for Problem 3.
+
+Three optional architecture changes are implemented on top of the Problem 2
+model. Each is selected by a field of GPTConfig (model_refined_config.py):
+
+  norm = "pre"    Pre-LN blocks and a final LayerNorm (GPT-2, Radford et al. 2019)
+  pos  = "rope"   Rotary position embedding (Su et al. 2021)
+  mlp  = "swiglu" SwiGLU feed-forward (Shazeer 2020; Dauphin et al. 2017)
+
+With norm="post", pos="learned", mlp="gelu" this file computes exactly the
+same function as model.py, which makes one-change-at-a-time ablations possible
+(see experiment.py).
+"""
 import math
 import torch
 from torch import nn
@@ -26,6 +38,26 @@ def get_batch(data, batch_size, block_size, device="cpu", generator=None):
     return x, y
 
 
+def rope_tables(head_dim, block_size, base=10000.0):
+    """Cos/sin tables for rotary position embedding, each (block_size, head_dim / 2).
+    Pair i of a head rotates by the angle  position * base^(-2i / head_dim).
+    """
+    inv_freq = base ** (-torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    angles = torch.arange(block_size, dtype=torch.float32)[:, None] * inv_freq[None, :]
+    return angles.cos(), angles.sin()
+
+
+def apply_rope(x, cos, sin):
+    """Rotate each (even, odd) pair of x by its position's angle.
+    x: (B, heads, T, head_dim); cos, sin: (T, head_dim / 2).
+    After rotating both q and k, the dot product q_m . k_n depends only on
+    the offset m - n, so attention sees relative positions.
+    """
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    rotated = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    return rotated.flatten(-2)
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -43,6 +75,11 @@ class CausalSelfAttention(nn.Module):
             .view(1, 1, config.block_size, config.block_size),
             persistent=False,
         )
+        self.use_rope = config.pos == "rope"
+        if self.use_rope:
+            cos, sin = rope_tables(self.head_dim, config.block_size)
+            self.register_buffer("rope_cos", cos, persistent=False)
+            self.register_buffer("rope_sin", sin, persistent=False)
 
     def forward(self, x):
         """Masked multi-head attention."""
@@ -53,8 +90,15 @@ class CausalSelfAttention(nn.Module):
                    .transpose(1, 2) for a in (q, k, v)]
         # True means the query may attend to the key position.
         mask = self.causal_mask[:, :, :length, :length]
-        # Copy your implementation of 2a from model.py or implement an alternative.
-        raise NotImplementedError("Implement attention for Problem 3")
+        if self.use_rope:
+            # Position enters here (not at the input): rotate Query and Key.
+            q = apply_rope(q, self.rope_cos[:length], self.rope_sin[:length])
+            k = apply_rope(k, self.rope_cos[:length], self.rope_sin[:length])
+        # Same scaled dot-product attention as 2a in model.py.
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        scores = scores.masked_fill(~mask, float("-inf"))
+        weights = self.attn_dropout(F.softmax(scores, dim=-1))
+        out = weights @ v
         out = out.transpose(1, 2).reshape(batch_size, length, embedding_size)
         return self.resid_dropout(self.c_proj(out))
 
@@ -71,18 +115,44 @@ class MLP(nn.Module):
         return self.dropout(self.c_proj(self.gelu(self.c_fc(x))))
 
 
+class SwiGLU(nn.Module):
+    """Gated feed-forward layer: c_proj( SiLU(a) * b ), where [a, b] = c_fc(x).
+    The hidden size is 2/3 of the GELU MLP's so the parameter count matches:
+    3 * n_embd * hidden  ~  2 * n_embd * (4 * n_embd).
+    """
+    def __init__(self, config):
+        super().__init__()
+        hidden = int(2 * 4 * config.n_embd / 3)
+        self.c_fc = nn.Linear(config.n_embd, 2 * hidden)
+        self.c_proj = nn.Linear(hidden, config.n_embd)
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self, x):
+        gate, value = self.c_fc(x).chunk(2, dim=-1)
+        return self.dropout(self.c_proj(F.silu(gate) * value))
+
+
 class Block(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.ln_1 = nn.LayerNorm(config.n_embd, eps=1e-5)
         self.attn = CausalSelfAttention(config)
         self.ln_2 = nn.LayerNorm(config.n_embd, eps=1e-5)
-        self.mlp = MLP(config)
+        self.mlp = SwiGLU(config) if config.mlp == "swiglu" else MLP(config)
+        self.pre_norm = config.norm == "pre"
 
     def forward(self, x):
         """Transformer block."""
-        # Copy your implementation of 2b from model.py or implement an alternative.
-        raise NotImplementedError("Implement Transformer block for Problem 3")
+        if self.pre_norm:
+            # Pre-LN: normalize the sublayer input; the skip path stays an
+            # identity, so gradients reach every layer without passing a norm.
+            x = x + self.attn(self.ln_1(x))
+            x = x + self.mlp(self.ln_2(x))
+        else:
+            # Post-LN (Problem 2): Add & Norm.
+            x = self.ln_1(x + self.attn(x))
+            x = self.ln_2(x + self.mlp(x))
+        return x
 
 
 class GPT(nn.Module):
@@ -90,9 +160,12 @@ class GPT(nn.Module):
         super().__init__()
         self.config = config
         self.wte = nn.Embedding(config.vocab_size, config.n_embd)
-        self.wpe = nn.Embedding(config.block_size, config.n_embd)
+        # RoPE puts position inside attention, so no position table is needed.
+        self.wpe = nn.Embedding(config.block_size, config.n_embd) if config.pos == "learned" else None
         self.drop = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList([Block(config) for _ in range(config.n_layer)])
+        # Pre-LN leaves the last residual stream unnormalized; normalize it once.
+        self.ln_f = nn.LayerNorm(config.n_embd, eps=1e-5) if config.norm == "pre" else None
         # Unembedding: map each embedding to scores for the vocabulary.
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
         self.apply(self._init_weights)
@@ -113,11 +186,16 @@ class GPT(nn.Module):
 
     def forward(self, idx):
         """Predict next-token logits of shape (B, T, V), where V=512."""
-        positions = torch.arange(idx.shape[1], device=idx.device)
-        token_embeddings = self.wte(idx)
-        position_embeddings = self.wpe(positions)
-        # Copy your implementation of 2c from model.py or implement an alternative.
-        raise NotImplementedError("Implement GPT forward for Problem 3")
+        x = self.wte(idx)
+        if self.wpe is not None:
+            positions = torch.arange(idx.shape[1], device=idx.device)
+            x = x + self.wpe(positions)
+        x = self.drop(x)
+        for block in self.blocks:
+            x = block(x)
+        if self.ln_f is not None:
+            x = self.ln_f(x)
+        return self.lm_head(x)
 
     def num_parameters(self):
         return sum(parameter.numel() for parameter in self.parameters())
@@ -130,8 +208,7 @@ def causal_lm_loss(logits, targets):
     """Cross-entropy loss for predicting the next token."""
     scores = logits.reshape(-1, logits.shape[-1])
     correct_tokens = targets.reshape(-1)
-    # Copy your implementation of 2d from model.py or implement an alternative.
-    raise NotImplementedError("Implement next-token loss for Problem 3")
+    return F.cross_entropy(scores, correct_tokens)
 
 
 def train_step(model, optimizer, x, y, grad_clip=1.0):
@@ -168,8 +245,9 @@ def generate(model, idx, max_new_tokens, temperature=0.0, top_k=None, generator=
     try:
         for _ in range(max_new_tokens):
             context = idx[:, -model.config.block_size:]
-            # Copy your implementation of 2e from model.py or implement an alternative.
-            raise NotImplementedError("Implement text generation for Problem 3")
+            logits = model(context)
+            next_token = select_next_token(logits[:, -1, :], temperature, top_k, generator)
+            idx = torch.cat([idx, next_token], dim=1)
         return idx
     finally:
         model.train(was_training)
