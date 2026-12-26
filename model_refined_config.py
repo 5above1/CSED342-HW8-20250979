@@ -13,7 +13,7 @@ class GPTConfig:
     # Baseline: 0.1. Training is only ~3 epochs, so the model underfits
     # and dropout hurts; see the report.
     dropout: float = 0.0
-    # --- Problem 3 switches. Current defaults: experiment 3 (pre-LN + RoPE, no dropout).
+    # --- Problem 3 switches. The defaults are the final (best) setting.
     # --- norm="post", pos="learned", mlp="gelu", dropout=0.1 gives exactly
     # --- the Problem 2 baseline. experiment.py overrides them per run.
     # "post": x = LN(x + f(x))   (baseline, original Transformer)
@@ -25,7 +25,7 @@ class GPTConfig:
     # "gelu"  : two-layer MLP with GELU, hidden size 4 * n_embd.
     # "swiglu": gated MLP (SiLU gate), hidden size chosen to keep the same
     #           number of parameters as the GELU MLP.
-    mlp: str = "gelu"
+    mlp: str = "swiglu"
 
     def __post_init__(self):
         if self.norm not in ("post", "pre"):
