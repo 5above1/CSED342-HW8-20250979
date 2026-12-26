@@ -1,0 +1,31 @@
+<h2>Problem 2. Implementation, training, and evaluation</h2>
+
+<h3>Part A. Implementation</h3>
+<p>I completed the five TODO regions in <code>model.py</code> and changed nothing outside them.</p>
+<ul>
+<li><b>2a. Masked multi-head attention.</b> <code>q</code>, <code>k</code>, <code>v</code> have shape (B, 8 heads, T, 32). The scores are <code>q @ k.transpose(-2, -1) / sqrt(head_dim)</code>, shape (B, 8, T, T). Positions where the causal mask is False (key position after the query position) are filled with −∞ using <code>masked_fill</code>, then softmax over the last dimension gives the attention weights, so future tokens get weight exactly 0. Dropout is applied to the weights, and <code>weights @ v</code> gives the weighted sum of Value vectors. No prebuilt attention function is used.</li>
+<li><b>2b. Transformer block.</b> Two Add &amp; Norm steps in the post-norm order of the lecture: <code>x = ln_1(x + attn(x))</code>, then <code>x = ln_2(x + mlp(x))</code>.</li>
+<li><b>2c. GPT forward.</b> Token embeddings (B, T, 256) and positional embeddings (T, 256) are added (broadcast over the batch), followed by dropout, the six blocks in order, and the final linear layer <code>lm_head</code>, which returns logits of shape (B, T, 512) without softmax.</li>
+<li><b>2d. Loss.</b> <code>F.cross_entropy</code> on the flattened scores (B·T, 512) and targets (B·T), i.e. the mean of −log p(correct next token) over all positions.</li>
+<li><b>2e. Generation.</b> In each iteration the model is run on the last 128 tokens, the logits of the last position are passed to the provided <code>select_next_token</code>, and the chosen token is concatenated to <code>idx</code>.</li>
+</ul>
+<p><b>Tests.</b> <code>python -m unittest discover -s tests -v</code> ran 8 tests and all 8 passed (7 model tests including the parameter count of 4,902,400 and the causal-mask checks for 2a and 2c, and 1 tokenizer test).</p>
+
+<h3>Part B. Results</h3>
+<p>The model was trained with the provided settings and no changes (batch size 16, 5,000 steps, AdamW, peak learning rate 3e-4 with 50 warm-up steps and cosine decay, seed 2026) on one NVIDIA RTX 4070 Laptop GPU with PyTorch 2.14.1. Training took about 95 seconds. The best checkpoint by validation loss was the one at the last step (5,000), so the model was still improving when training stopped.</p>
+<pre>python train.py --out runs/baseline --device auto
+python evaluate.py --checkpoint runs/baseline/best.pt --split val
+python evaluate.py --checkpoint runs/baseline/best.pt --split test
+python sample.py --checkpoint runs/baseline/best.pt --prompt "Once upon a time"</pre>
+<table>
+<tr><th>Model</th><th class="r">Validation PPL</th><th class="r">Test PPL</th><th class="r">Parameters</th></tr>
+<tr><td>Baseline (Problem 2)</td><td class="r">8.1997</td><td class="r">8.0717</td><td class="r">4,902,400</td></tr>
+</table>
+<p>A PPL of about 8.2 means that, on average, the model is as uncertain as if it were choosing uniformly among about 8 of the 512 tokens. An untrained model starts near 512 (the validation PPL at step 0 was 563), so most of the gain comes from learning word spelling and common phrases. The validation and test PPL are close, as expected for two splits from the same distribution.</p>
+
+<p><b>Generated example</b> (prompt "Once upon a time", default temperature 0.8, top-<i>k</i> 40, seed 2026, 128 new tokens):</p>
+<blockquote>Once upon a time there was a small girl named Lily. She was three years old and wanted to go.<br><br>
+One day, Lily's mommy grabed the park and went to a special swing. Then they saw a big park in the park. It was a great shiny fruffy blue, made a beautiful day.<br><br>
+She got to her own flowers and touched the munnel flowers</blockquote>
+<p><b>What it does well.</b> The text has the form of a TinyStories story: the typical opening, a named main character with an age, "One day, …" to start the events, short simple sentences, and paragraph breaks. Most words are spelled correctly even though they are built from several BPE pieces, and local grammar is mostly right (subject–verb–object order, articles, past tense, "Lily" → "She"/"her"). The topic words (park, swing, flowers, mommy) fit together.</p>
+<p><b>What it does not do well.</b> (1) It invents or misspells words such as "grabed", "fruffy", and "munnel". With a 512-token vocabulary a word is several tokens, and the model sometimes joins pieces that do not form a real word. (2) Sentences are locally fluent but do not make sense: "grabed the park", "a big park in the park", "a great shiny fruffy blue, made a beautiful day". (3) There is no real plot. "wanted to go" has no destination, and the events do not follow from each other. The model has learned the short-range statistics of the text but not meaning or long-range structure, which is reasonable for a 4.9M-parameter model that saw the 3.5M-token training set only about three times.</p>

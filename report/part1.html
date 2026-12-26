@@ -1,0 +1,45 @@
+<h2>Problem 1. Understanding Transformer</h2>
+
+<h3>1a. Self-attention</h3>
+<p>Self-attention lets every token update its own vector by looking at the other tokens in the same sequence.
+Each token's input vector <i>x</i> is turned into three different vectors by three learned linear maps:</p>
+<ul>
+<li><b>Query (q)</b>: "what am I looking for?" It belongs to the token that is being updated.</li>
+<li><b>Key (k)</b>: "what do I contain?" It is the label that other tokens compare their Query with.</li>
+<li><b>Value (v)</b>: "what do I pass on if I am chosen?" It is the content that actually gets mixed into the output.</li>
+</ul>
+<p>So Query and Key only decide <i>where</i> to look, and Value decides <i>what</i> is copied. A dictionary lookup is a good picture:
+a normal dictionary returns the one value whose key equals the query, while attention returns a soft mixture of all values, weighted by how well each key matches the query.</p>
+<p class="eq">Attention(Q, K, V) = softmax( QK<sup>⊤</sup> / √d<sub>k</sub> ) V</p>
+<p>For a sequence of <i>T</i> tokens, Q, K are <i>T</i> × d<sub>k</sub> matrices and V is <i>T</i> × d<sub>v</sub> (one row per token). The steps are:</p>
+<ol>
+<li><b>Scores.</b> QK<sup>⊤</sup> is a <i>T</i> × <i>T</i> matrix. Entry (<i>i</i>, <i>j</i>) is the dot product q<sub>i</sub> · k<sub>j</sub>, which is large when token <i>j</i>'s key points in the same direction as token <i>i</i>'s query.</li>
+<li><b>Scaling.</b> Every score is divided by √d<sub>k</sub>. A dot product of two d<sub>k</sub>-dimensional vectors with unit-variance entries has variance d<sub>k</sub>, so without scaling the scores grow with the dimension, softmax becomes almost one-hot, and its gradient becomes very small. Dividing by √d<sub>k</sub> brings the variance back to about 1.</li>
+<li><b>Softmax over each row.</b> Row <i>i</i> becomes the attention weights α<sub>i1</sub>, …, α<sub>iT</sub>, with α<sub>ij</sub> = exp(s<sub>ij</sub>) / Σ<sub>l</sub> exp(s<sub>il</sub>). They are positive and sum to 1, so they say what fraction of token <i>i</i>'s attention goes to token <i>j</i>.</li>
+<li><b>Weighted sum of Values.</b> Multiplying the weight matrix by V gives output<sub>i</sub> = Σ<sub>j</sub> α<sub>ij</sub> v<sub>j</sub>. The new vector of token <i>i</i> is an average of all Value vectors, dominated by the tokens it attends to most.</li>
+</ol>
+<p><b>Small example.</b> Suppose the token "it" has scores (2, 0, 0) against the keys of ("cat", "sat", "it") after scaling. Softmax gives weights ≈ (0.79, 0.11, 0.11), so the output for "it" is 0.79·v<sub>cat</sub> + 0.11·v<sub>sat</sub> + 0.11·v<sub>it</sub>: the vector of "it" now mostly carries the information of "cat".</p>
+
+<h3>1b. Multi-head attention and masked attention</h3>
+<p><b>Why multiple heads.</b> One attention head produces only one set of weights per token, and because softmax sums to 1 it has to average all the things it wants to look at into a single mixture. But a token usually needs several kinds of relations at the same time, for example the subject of its verb, the previous word, and the noun a pronoun refers to. Multi-head attention splits the embedding into <i>h</i> smaller parts (in our model 256 = 8 heads × 32 dimensions), and each head has its own Q, K, V projections, so each head can learn its own attention pattern in its own subspace. The outputs of the heads are concatenated and mixed by a linear layer. Because each head is <i>h</i> times smaller, the total cost is about the same as one full-size head.</p>
+<p><b>Which tokens can be attended to.</b> With the causal mask, position <i>i</i> can attend only to positions ≤ <i>i</i>:</p>
+<table class="small">
+<tr><th>Token (query)</th><th>Can attend to</th><th>Masked</th></tr>
+<tr><td><code>I</code></td><td><code>I</code></td><td><code>like</code>, <code>cats</code></td></tr>
+<tr><td><code>like</code></td><td><code>I</code>, <code>like</code></td><td><code>cats</code></td></tr>
+<tr><td><code>cats</code></td><td><code>I</code>, <code>like</code>, <code>cats</code></td><td>(none)</td></tr>
+</table>
+<p>In the implementation, the masked entries of the score matrix (the part above the diagonal) are set to −∞ <i>before</i> softmax, so their weights become exactly 0 and the remaining weights still sum to 1.</p>
+<p><b>Why future tokens must be masked.</b> During training the whole sentence is given at once, and the output at position <i>i</i> is trained to predict token <i>i</i>+1. The output at <code>I</code> must predict <code>like</code>, and the output at <code>like</code> must predict <code>cats</code>. If <code>I</code> could attend to <code>like</code>, the answer would already be in its input, and the model could reach a very low loss just by copying it instead of learning the language. At generation time the future tokens do not exist yet, so such a model would be useless: training and generation would not match. The mask makes every position see exactly what it will see during generation. It also makes training efficient, because one forward pass gives <i>T</i> valid next-token predictions (one for each prefix) in parallel.</p>
+
+<h3>1c. Positional encoding and text generation</h3>
+<p><b>Why positional encoding is needed.</b> Self-attention itself has no notion of order. The score between two tokens depends only on their vectors, and the output is a weighted <i>sum</i>, which does not change when the inputs are reordered. Without position information, "dog bites man" and "man bites dog" would give each word the same set of vectors to attend to, so the model could not tell them apart (it would treat the sentence as a bag of words). An RNN gets the order for free by reading tokens one by one, but a Transformer reads all tokens in parallel, so the position has to be put into the input. Positional encoding adds a vector that depends on the position to each token embedding, <i>x<sub>i</sub></i> = TokenEmb(token<sub>i</sub>) + PosEmb(<i>i</i>). The original Transformer uses fixed sine/cosine functions; our model uses a learned table with one vector for each of the 128 positions. After this addition the same word at different positions has a different vector, so attention can use order and distance.</p>
+<p><b>How a decoder-only model generates text.</b> Generation is autoregressive: the model repeatedly predicts one next token and feeds it back.</p>
+<ol>
+<li>The prompt (e.g. "Once upon a time") is tokenized into IDs.</li>
+<li>The IDs are converted to token embeddings plus positional embeddings and passed through the stack of Transformer blocks (masked multi-head attention and MLP, each with skip connection and layer normalization). This gives one contextual vector per position.</li>
+<li>Only the vector at the <b>last</b> position is used, because it has seen the whole prefix. The final linear layer (unembedding) multiplies this <i>d</i>-dimensional vector by a <i>V</i> × <i>d</i> matrix and produces one score (logit) for each of the <i>V</i> vocabulary tokens (here <i>d</i> = 256, <i>V</i> = 512). Row <i>w</i> of the matrix acts as a template for token <i>w</i>, and the logit is how well the hidden vector matches it. It is the reverse of the embedding step (ID → vector at the input, vector → scores over IDs at the output); in our model the two even share the same weight matrix.</li>
+<li>Softmax turns the logits into a probability distribution over the next token. One token is chosen from it: the most likely one (greedy), or a random sample, often with a temperature and top-<i>k</i> filter.</li>
+<li>The chosen token is appended to the sequence, and steps 2–4 are repeated with the longer sequence. If the sequence is longer than the maximum context (128 tokens), only the most recent 128 tokens are given to the model. Generation stops after a fixed number of tokens or at an end-of-text token.</li>
+</ol>
+<p>For example, "I" → model → "like" is chosen → "I like" → model → "cats" is chosen → "I like cats" → … Each new token is conditioned on all the tokens before it, which is exactly the situation the causal mask prepared the model for during training.</p>

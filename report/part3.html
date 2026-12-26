@@ -1,0 +1,39 @@
+<h2>Problem 3. Further improvements (optional)</h2>
+<p><b>Setup.</b> All changes are in <code>model_refined.py</code> / <code>model_refined_config.py</code>; <code>model.py</code> is untouched. Each idea is a switch in <code>GPTConfig</code> (<code>norm</code>, <code>pos</code>, <code>mlp</code>, <code>dropout</code>). With the switches set to the baseline values the refined model gives the same outputs as <code>model.py</code> for the same weights (I checked this numerically), so the comparison below changes one thing at a time. Every run uses the same budget as Problem 2: batch size 16, 5,000 steps, seed 2026, same data, tokenizer (512), context length (128), and evaluation script. Only the learning rate was changed in the training settings (<code>--lr</code> / <code>configs/refined.json</code>). <code>experiment.py</code> is a small wrapper that overrides the config fields for one run and then calls the provided <code>train.py</code>.</p>
+
+<h3>Methods and reasons</h3>
+<ul>
+<li><b>Pre-LN + final LayerNorm</b> [3, 4]. The baseline is post-LN, <code>x = LN(x + f(x))</code>, so the skip path goes through a LayerNorm in every block. Pre-LN, <code>x = x + f(LN(x))</code>, keeps the skip path an identity, so gradients reach all layers directly. This is known to make training more stable and to allow larger learning rates. One LayerNorm is added before the unembedding (+512 parameters).</li>
+<li><b>Rotary position embedding (RoPE)</b> [5]. Instead of adding a learned vector for each absolute position at the input, RoPE rotates each 2-D pair of the Query and Key by an angle proportional to the position, in every layer. Then q<sub>m</sub>·k<sub>n</sub> depends only on the offset <i>m</i> − <i>n</i>. I expected this to help because (i) what matters in stories is mostly relative distance ("the previous word"), and (ii) training samples windows at random offsets, so the absolute position of a token carries no meaning, and a learned table has to learn each of the 128 positions separately from little data. RoPE has no parameters, so the position table is removed (−32,768 parameters).</li>
+<li><b>Dropout 0.1 → 0.</b> 5,000 × 16 × 128 ≈ 10.2M tokens is only about 3 passes over the 3.46M training tokens, and in the baseline the best checkpoint was the last step. The model is underfitting, not overfitting, so regularization should cost more than it gives.</li>
+<li><b>Higher learning rate</b> (3e-4 → 1e-3, 2e-3). With only 5,000 steps, a small model may simply not move far enough with 3e-4.</li>
+<li><b>SwiGLU feed-forward</b> [6]. <code>c_proj(SiLU(a) · b)</code> with <code>[a, b] = c_fc(x)</code>: a gated MLP used in recent LLMs. The hidden size is 2/3 of the GELU MLP (682 instead of 1024) so the parameter count stays the same.</li>
+</ul>
+
+<h3>Results</h3>
+<table>
+<tr><th>#</th><th>Model / change</th><th class="r">LR</th><th class="r">Validation PPL</th><th class="r">Parameters</th></tr>
+<tr><td>0</td><td>Baseline (Problem 2): post-LN, learned positions, GELU, dropout 0.1</td><td class="r">3e-4</td><td class="r">8.1997</td><td class="r">4,902,400</td></tr>
+<tr><td>A</td><td>0 + higher learning rate only</td><td class="r">1e-3</td><td class="r">184.0354</td><td class="r">4,902,400</td></tr>
+<tr><td>B</td><td>0 + dropout 0 only</td><td class="r">3e-4</td><td class="r">7.5180</td><td class="r">4,902,400</td></tr>
+<tr><td>1</td><td>0 + Pre-LN and final LayerNorm</td><td class="r">3e-4</td><td class="r">6.8066</td><td class="r">4,902,912</td></tr>
+<tr><td>2</td><td>1 + RoPE (no position table)</td><td class="r">3e-4</td><td class="r">6.0566</td><td class="r">4,870,144</td></tr>
+<tr><td>3</td><td>2 + dropout 0</td><td class="r">3e-4</td><td class="r">5.7198</td><td class="r">4,870,144</td></tr>
+<tr><td>4</td><td>3 + higher learning rate</td><td class="r">1e-3</td><td class="r">5.0964</td><td class="r">4,870,144</td></tr>
+<tr><td>4′</td><td>3 + even higher learning rate</td><td class="r">2e-3</td><td class="r">5.0438</td><td class="r">4,870,144</td></tr>
+<tr class="best"><td>5</td><td>4 + SwiGLU (final model, <code>runs/refinement</code>)</td><td class="r">1e-3</td><td class="r">5.0238</td><td class="r">4,869,112</td></tr>
+<tr><td>5′</td><td>5 with learning rate 2e-3</td><td class="r">2e-3</td><td class="r">5.0072</td><td class="r">4,869,112</td></tr>
+</table>
+<p>The final model (row 5) reaches validation PPL <b>5.0238</b> and test PPL <b>4.9779</b> with 4,869,112 parameters, compared with 8.1997 / 8.0717 and 4,902,400 for the baseline: about 39% lower PPL with 33,288 fewer parameters and the same number of training steps.</p>
+
+<h3>Analysis</h3>
+<ul>
+<li><b>Normalization order was the most important change, and it is what makes the higher learning rate usable.</b> Pre-LN alone gave 8.20 → 6.81. The more interesting result is row A: the post-LN baseline with learning rate 1e-3 did not train at all. Its validation PPL stayed at about 185 from step 100 to the end. I computed the PPL of a unigram model (token frequencies of the training set, no context) on the validation set and got 184.01, almost exactly the 184.04 of run A, so that model collapsed to predicting token frequencies and ignored its input. The same learning rate on the pre-LN model (row 4) gave another large gain (5.72 → 5.10). So the two changes should be seen together: pre-LN does not only improve PPL at 3e-4, it also widens the range of usable learning rates.</li>
+<li><b>RoPE</b> gave 6.81 → 6.06 while removing parameters. The gain is largest early in training (validation PPL at step 500: 24.7 → 16.2), which fits the reason above: the relative-position structure is built in and does not have to be learned.</li>
+<li><b>Dropout</b> hurt in both architectures (8.20 → 7.52 for the baseline, 6.06 → 5.72 for pre-LN + RoPE), which agrees with the underfitting argument. In every run the best checkpoint was the last step. With a much longer schedule the answer could be different.</li>
+<li><b>Learning rate 2e-3 vs 1e-3, and SwiGLU vs GELU,</b> changed validation PPL by only 0.02–0.07 (rows 4, 4′, 5, 5′). I ran one seed per setting, so I cannot claim these differences are real. SwiGLU was consistently a little better at both learning rates and clearly faster early (step 500: 11.55 → 9.80 at 1e-3), so I kept it, and I kept 1e-3 as the more conservative learning rate even though row 5′ is 0.017 lower.</li>
+<li><b>Limitations.</b> One seed per run; the validation set was used to choose among about ten settings, so the validation PPL of the final model is slightly optimistic, but the test PPL (used only once, for rows 0 and 5) shows the same improvement. I kept batch size and steps fixed for a fair comparison, so gains from simply training longer were not explored.</li>
+</ul>
+<p><b>Sample from the final model</b> (same prompt, seed and sampling settings as in Problem 2):</p>
+<blockquote>Once upon a time there was a small girl named Emma. Emma was a silly girl. She loved to play with her toys. One day, Emily decided to help her give her a big hug. When Lily got to the ingredient, she saw that the kitten was very fast and tired.<br><br>"Wow, Lily, Emily, I am fair!" she said to her mum. "Yes, let's go</blockquote>
+<p>Compared with the baseline sample there are no invented words, the sentences are grammatical, and dialogue with quotation marks appears. The story is still not coherent: the character's name drifts (Emma → Emily → Lily), and "got to the ingredient" makes no sense. Lower PPL improved spelling and local fluency much more than long-range consistency.</p>

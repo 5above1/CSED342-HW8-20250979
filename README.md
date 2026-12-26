@@ -16,7 +16,20 @@ Complete this table after training the baseline model (Problem 2). Include the s
 
 | Model | Validation PPL ↓ | Test PPL ↓ | Parameters |
 | :--- | ---: | ---: | ---: |
-| Baseline (Problem 2) | [TODO] | [TODO] | [TODO] |
+| Baseline (Problem 2) | 8.1997 | 8.0717 | 4,902,400 |
+| Refined (Problem 3, optional) | 5.0238 | 4.9779 | 4,869,112 |
+
+Student: 20250979 오상원. Both models were trained with batch size 16 for 5,000 steps (seed 2026) on one NVIDIA RTX 4070 Laptop GPU with PyTorch 2.14.1 (CUDA 12.6). All 8 provided tests pass.
+
+Commands used for the baseline (Problem 2), run from the repository root:
+
+```bash
+python -m unittest discover -s tests -v
+python train.py --out runs/baseline --device auto
+python evaluate.py --checkpoint runs/baseline/best.pt --split val
+python evaluate.py --checkpoint runs/baseline/best.pt --split test
+python sample.py --checkpoint runs/baseline/best.pt --prompt "Once upon a time"
+```
 
 **Report:** [Final report PDF](report/final_report.pdf) (create the `report/` directory yourself).
 
@@ -133,8 +146,43 @@ Keep the optional model within 5M parameters and use the same dataset and evalua
 
 | Method / change (optional) | Validation PPL ↓ | Parameters |
 | :--- | ---: | ---: |
-| Baseline (Problem 2) | [TODO] | [TODO] |
-| Your experiment | [TODO] | [TODO] |
+| Baseline (Problem 2): post-LN, learned positions, GELU, dropout 0.1, lr 3e-4 | 8.1997 | 4,902,400 |
+| A. Baseline + lr 1e-3 only (collapsed to unigram prediction) | 184.0354 | 4,902,400 |
+| B. Baseline + dropout 0 only | 7.5180 | 4,902,400 |
+| 1. Pre-LN + final LayerNorm | 6.8066 | 4,902,912 |
+| 2. (1) + RoPE instead of learned positions | 6.0566 | 4,870,144 |
+| 3. (2) + dropout 0 | 5.7198 | 4,870,144 |
+| 4. (3) + lr 1e-3 | 5.0964 | 4,870,144 |
+| 4'. (3) + lr 2e-3 | 5.0438 | 4,870,144 |
+| **5. (4) + SwiGLU MLP — final model, `runs/refinement`** | **5.0238** | **4,869,112** |
+| 5'. (5) with lr 2e-3 | 5.0072 | 4,869,112 |
+
+The final model (row 5) has test PPL 4.9779. Its checkpoint is [runs/refinement/best.pt](runs/refinement/best.pt). The methods, reasons, and analysis are in the report.
+
+#### Reproducing Problem 3
+
+The defaults in `model_refined_config.py` are the final setting (row 5); `configs/refined.json` is `configs/small.json` with the learning rate changed to 1e-3.
+
+```bash
+python train.py --module model_refined --config configs/refined.json --out runs/refinement --device auto
+python evaluate.py --module model_refined --checkpoint runs/refinement/best.pt --split val
+python evaluate.py --module model_refined --checkpoint runs/refinement/best.pt --split test
+python sample.py --checkpoint runs/refinement/best.pt --prompt "Once upon a time"
+```
+
+The other rows were trained with `experiment.py`, which overrides `GPTConfig` fields for one run and then calls the provided `train.py` (arguments after `--` go to `train.py`):
+
+```bash
+BASE="norm=post pos=learned mlp=gelu dropout=0.1"   # same function as model.py
+python experiment.py --set $BASE -- --out runs/p3_post_lr1e3 --lr 1e-3                                              # A
+python experiment.py --set norm=post pos=learned mlp=gelu dropout=0.0 -- --out runs/p3_post_nodrop                  # B
+python experiment.py --set norm=pre pos=learned mlp=gelu dropout=0.1 -- --out runs/p3_prenorm                       # 1
+python experiment.py --set norm=pre pos=rope mlp=gelu dropout=0.1 -- --out runs/p3_rope                             # 2
+python experiment.py --set norm=pre pos=rope mlp=gelu dropout=0.0 -- --out runs/p3_rope_nodrop                      # 3
+python experiment.py --set norm=pre pos=rope mlp=gelu dropout=0.0 -- --out runs/p3_rope_nodrop_lr1e3 --lr 1e-3      # 4
+python experiment.py --set norm=pre pos=rope mlp=gelu dropout=0.0 -- --out runs/p3_rope_nodrop_lr2e3 --lr 2e-3      # 4'
+python experiment.py --set norm=pre pos=rope mlp=swiglu dropout=0.0 -- --out runs/p3_swiglu_lr2e3 --lr 2e-3         # 5'
+```
 
 Add rows as needed if you attempt this problem; otherwise, you may omit this table. Make a separate, meaningful commit for each improvement or experiment, and push your changes to GitHub as you work.
 
